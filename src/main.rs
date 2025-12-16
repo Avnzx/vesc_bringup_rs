@@ -102,7 +102,7 @@ fn main() -> ! {
     hprintln!("STATUS2 RECV: {}", rxdata & 0xFF);
 
     // Disable OCP (leave reporting enabled though) & Use lowest gate drive current
-    drv8301_transfer(&mut spi3, &mut spi_ncs, FLAG_WR | REG_CTRL1 | (2u16 << 4) | (2u16));
+    drv8301_transfer(&mut spi3, &mut spi_ncs, FLAG_WR | REG_CTRL1 | (2u16 << 4));
     drv8301_transfer(&mut spi3, &mut spi_ncs, FLAG_RD | REG_CTRL1);
     rxdata = drv8301_transfer(&mut spi3, &mut spi_ncs, FLAG_RD);
     hprintln!("CTRL1 RECV: {}", rxdata);
