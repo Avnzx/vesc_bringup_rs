@@ -7,17 +7,27 @@
 #![no_std]
 #![no_main]
 
-use cortex_m_semihosting::hprintln;
+use core::cell::RefCell;
+
+use cortex_m::interrupt::Mutex;
+use fixed::{traits::FixedSigned, types::I16F16};
+use foc::{
+    park_clarke::{inverse_park, RotatingReferenceFrame},
+    pwm::{Modulation, Sinusoidal},
+};
 use panic_semihosting as _;
 
-use cortex_m_rt::entry;
+use cortex_m_rt::{entry, exception};
+use cortex_m_semihosting::hprintln;
 
 use stm32f4xx_hal::{
     gpio::{GpioExt, PinState, Speed},
     hal::digital::{OutputPin, *},
+    pac::TIM1,
     prelude::*,
     rcc::*,
     spi::{Instance, Mode, Phase, Polarity, Spi},
+    timer::PwmChannel,
 };
 
 const FLAG_WR: u16 = 0x0000;
@@ -28,29 +38,15 @@ const REG_STAT2: u16 = 1 << 11;
 const REG_CTRL1: u16 = 2 << 11;
 const REG_CTRL2: u16 = 3 << 11;
 
-fn drv8301_transfer<T: Instance, E: stm32f4xx_hal::hal::digital::Error>(
-    spi: &mut Spi<T>,
-    ncs: &mut dyn OutputPin<Error = E>,
-    data: u16
-) -> u16 {
-    let mut data: [u8; 2]= data.to_be_bytes();
-
-    let _ = ncs.set_low();
-    cortex_m::asm::nop();
-    cortex_m::asm::nop();
-    cortex_m::asm::nop();
-    let _ = spi.transfer_in_place(&mut data);
-    cortex_m::asm::nop();
-    cortex_m::asm::nop();
-    cortex_m::asm::nop();
-    let _ = ncs.set_high();
-
-    u16::from_be_bytes([data[0], data[1]])
-}
-
-
-
-
+static G_PWMS: Mutex<
+    RefCell<
+        Option<(
+            PwmChannel<TIM1, 0, true>,
+            PwmChannel<TIM1, 1, true>,
+            PwmChannel<TIM1, 2, true>,
+        )>,
+    >,
+> = Mutex::new(RefCell::new(None));
 
 ///////////
 // Main. //
@@ -58,21 +54,28 @@ fn drv8301_transfer<T: Instance, E: stm32f4xx_hal::hal::digital::Error>(
 #[entry]
 fn main() -> ! {
     // Embedded boilerplate...
+    let cp = cortex_m::Peripherals::take().unwrap();
     let dp = stm32f4xx_hal::pac::Peripherals::take().unwrap();
 
-    let mut rcc = dp.RCC.freeze(Config::hse(24.MHz()));
+    // TODO: Check registers
+    let mut rcc = dp.RCC.freeze(
+        Config::hse(24.MHz())
+            .sysclk(168.MHz())
+            .hclk(168.MHz())
+            .pclk1(42.MHz())
+            .pclk2(84.MHz()),
+    );
 
     let gpioa = dp.GPIOA.split(&mut rcc);
     let gpiob = dp.GPIOB.split(&mut rcc);
     let gpioc = dp.GPIOC.split(&mut rcc);
-
 
     let mut gate_en = gpiob.pb5.into_push_pull_output_in_state(PinState::Low);
     let nfault = gpiob.pb7.into_floating_input();
     let mut led_green = gpiob.pb0.into_push_pull_output();
 
     gate_en.set_high();
-    hprintln!("FAULT? {}", if nfault.is_low() {"Y"} else {"N"});
+    hprintln!("FAULT? {}", if nfault.is_low() { "Y" } else { "N" });
 
     hprintln!("Set up basic pins.. Moving onto SPI");
     let spi_miso = gpioc.pc11.into_alternate().speed(Speed::VeryHigh);
@@ -94,33 +97,94 @@ fn main() -> ! {
 
     drv8301_transfer(&mut spi3, &mut spi_ncs, FLAG_RD | REG_STAT1);
     let mut rxdata = drv8301_transfer(&mut spi3, &mut spi_ncs, FLAG_RD | REG_STAT2);
-    hprintln!("STATUS1 RECV: {}", rxdata);
+    hprintln!("STATUS1 RECV: {}", rxdata & 0x3FF);
     rxdata = drv8301_transfer(&mut spi3, &mut spi_ncs, FLAG_RD);
-    hprintln!("STATUS2 RECV: {}", rxdata);
-       
-    // Disable OCP (leave reporting enabled though) 
-    drv8301_transfer(&mut spi3, &mut spi_ncs, FLAG_WR | REG_CTRL1 | (2u16 << 4));
+    hprintln!("STATUS2 RECV: {}", rxdata & 0xFF);
+
+    // Disable OCP (leave reporting enabled though) & Use lowest gate drive current
+    drv8301_transfer(&mut spi3, &mut spi_ncs, FLAG_WR | REG_CTRL1 | (2u16 << 4) | (2u16));
     drv8301_transfer(&mut spi3, &mut spi_ncs, FLAG_RD | REG_CTRL1);
     rxdata = drv8301_transfer(&mut spi3, &mut spi_ncs, FLAG_RD);
     hprintln!("CTRL1 RECV: {}", rxdata);
-    
+
     drv8301_transfer(&mut spi3, &mut spi_ncs, FLAG_RD | REG_CTRL2);
     rxdata = drv8301_transfer(&mut spi3, &mut spi_ncs, FLAG_RD);
     hprintln!("CTRL2 RECV: {}", rxdata);
 
-    
-
-
     // TODO: Find normal RCC config and frequency for TIM1
-    let (mut pwm_mgr, (ch1, ch2, ch3, ..)) = dp.TIM1.pwm_hz(10.kHz(), &mut rcc);
-    // TODO: pwm_mgr.set_cms(Center);
+    let (mut pwm_mgr, (ch1, ch2, ch3, ..)) = dp.TIM1.pwm_hz(5.Hz(), &mut rcc);
     // TODO: pwm_mgr.set_dead_time(dts_ticks);
+    pwm_mgr.set_cms(stm32f4xx_hal::timer::CenterAlignedMode::CenterAligned1);
 
-    let pwm_c1 = ch1.with(gpioa.pa8).with_complementary(gpiob.pb13);
-    let pwm_c2 = ch2.with(gpioa.pa9).with_complementary(gpiob.pb14);
-    let pwm_c3 = ch3.with(gpioa.pa10).with_complementary(gpiob.pb15);
+    let mut pwm_c1 = ch1
+        .with(
+            gpioa
+                .pa8
+                .into_push_pull_output_in_state(PinState::Low)
+                .speed(Speed::VeryHigh),
+        )
+        .with_complementary(
+            gpiob
+                .pb13
+                .into_push_pull_output_in_state(PinState::Low)
+                .speed(Speed::VeryHigh),
+        );
+    pwm_c1.set_polarity(stm32f4xx_hal::timer::Polarity::ActiveHigh);
+    pwm_c1.set_complementary_polarity(stm32f4xx_hal::timer::Polarity::ActiveHigh);
+    pwm_c1.enable();
+    pwm_c1.enable_complementary();
 
+    let mut pwm_c2 = ch2
+        .with(
+            gpioa
+                .pa9
+                .into_push_pull_output_in_state(PinState::Low)
+                .speed(Speed::VeryHigh),
+        )
+        .with_complementary(
+            gpiob
+                .pb14
+                .into_push_pull_output_in_state(PinState::Low)
+                .speed(Speed::VeryHigh),
+        );
+    pwm_c2.set_polarity(stm32f4xx_hal::timer::Polarity::ActiveHigh);
+    pwm_c2.set_complementary_polarity(stm32f4xx_hal::timer::Polarity::ActiveHigh);
+    pwm_c2.enable();
+    pwm_c2.enable_complementary();
 
+    let mut pwm_c3 = ch3
+        .with(
+            gpioa
+                .pa10
+                .into_push_pull_output_in_state(PinState::Low)
+                .speed(Speed::VeryHigh),
+        )
+        .with_complementary(
+            gpiob
+                .pb15
+                .into_push_pull_output_in_state(PinState::Low)
+                .speed(Speed::VeryHigh),
+        );
+    pwm_c3.set_polarity(stm32f4xx_hal::timer::Polarity::ActiveHigh);
+    pwm_c3.set_complementary_polarity(stm32f4xx_hal::timer::Polarity::ActiveHigh);
+    pwm_c3.enable();
+    pwm_c3.enable_complementary();
+
+    //cortex_m::interrupt::free(|cs| {
+    //    G_PWMS.borrow(cs).replace(Some((pwm_c1, pwm_c2, pwm_c3)));
+    //});
+
+    /*
+    let mut tim_syst = cp.SYST;
+    tim_syst.set_reload(168000 - 1); // 1kHz
+    tim_syst.clear_current();
+    tim_syst.enable_interrupt();
+    tim_syst.enable_counter();`
+    */
+    
+    pwm_c1.set_duty(pwm_c1.get_max_duty() / 2);
+    pwm_c2.set_duty(pwm_c1.get_max_duty() / 5);
+    pwm_c3.set_duty(pwm_c1.get_max_duty() / 5);
 
     loop {
         for _ in 0..250_000 {
@@ -128,16 +192,67 @@ fn main() -> ! {
         }
 
         led_green.toggle();
-    
 
-        hprintln!("FAULT? {}", if nfault.is_low() {"Y"} else {"N"});
+        hprintln!("FAULT? {}", if nfault.is_low() { "Y" } else { "N" });
         drv8301_transfer(&mut spi3, &mut spi_ncs, FLAG_RD | REG_STAT1);
         let mut rxdata = drv8301_transfer(&mut spi3, &mut spi_ncs, FLAG_RD | REG_STAT2);
         hprintln!("STATUS1 RECV: {}", rxdata);
         rxdata = drv8301_transfer(&mut spi3, &mut spi_ncs, FLAG_RD);
         hprintln!("STATUS2 RECV: {}", rxdata);
-        
-
     }
 }
 
+// SysTick freq == 1kHz
+#[exception]
+fn SysTick() {
+    /*
+    // Voltage expressed as a duty cycle... I don't care vro
+    static mut ANGLE: I16F16 = I16F16::lit("0");
+    const V_D: I16F16 = I16F16::lit("0");
+    const V_Q: I16F16 = I16F16::lit("0.2"); // Duty cycle from -1 to 1
+
+    // Cooked, will wrap and fuck us but whatever
+    *ANGLE = *ANGLE + I16F16::lit("0.01");
+
+    let (sin_angle, cos_angle) = cordic::sin_cos(*ANGLE);
+    let v_ab: foc::park_clarke::TwoPhaseReferenceFrame = inverse_park(
+        cos_angle,
+        sin_angle,
+        RotatingReferenceFrame { d: V_D, q: V_Q },
+    );
+    // vvvv sinusoidal does inverse clarke vvvv
+    let v_abc = Sinusoidal::as_compare_value::<{ u16::max_value() }>(v_ab);
+
+    cortex_m::interrupt::free(|cs| {
+        let mut pwm = G_PWMS.borrow(cs).borrow_mut();
+        if pwm.is_none() {
+            return;
+        }
+
+        let (a, b, c) = pwm.as_mut().unwrap();
+        a.set_duty(v_abc[0]);
+        b.set_duty(v_abc[0]);
+        c.set_duty(v_abc[1]);
+    });
+    */
+}
+
+fn drv8301_transfer<T: Instance, E: stm32f4xx_hal::hal::digital::Error>(
+    spi: &mut Spi<T>,
+    ncs: &mut dyn OutputPin<Error = E>,
+    data: u16,
+) -> u16 {
+    let mut data: [u8; 2] = data.to_be_bytes();
+
+    let _ = ncs.set_low();
+    cortex_m::asm::nop();
+    cortex_m::asm::nop();
+    cortex_m::asm::nop();
+    let _ = spi.transfer_in_place(&mut data);
+    cortex_m::asm::nop();
+    cortex_m::asm::nop();
+    cortex_m::asm::nop();
+    let _ = ncs.set_high();
+
+    u16::from_be_bytes([data[0], data[1]])
+}

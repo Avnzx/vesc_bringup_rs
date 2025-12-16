@@ -17,6 +17,8 @@ embedded-io = "0.6.1"
 libm = "0.2.15"
 cortex-m-log = { version = "0.8.0", features = ["itm"]}
 foc = "0.3.0"
+cordic = "0.1.5"
+fixed = "1.29.0"
 
 
 [dependencies.stm32f4xx-hal]

@@ -573,12 +573,14 @@ name = "vesc_rust_test"
 version = "0.0.1"
 dependencies = [
  "cfg-if",
+ "cordic",
  "cortex-m",
  "cortex-m-log",
  "cortex-m-rt",
  "cortex-m-semihosting",
  "embedded-alloc",
  "embedded-io",
+ "fixed",
  "foc",
  "heapless",
  "libm",

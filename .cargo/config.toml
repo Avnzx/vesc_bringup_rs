@@ -2,6 +2,7 @@
 rustflags = [
     "-C", "opt-level=s", 	# size optimisations are necessary
     "-C", "panic=abort",
+    "-g",
 ]
 
 [target.'cfg(all(target_arch = "arm", target_os = "none"))']
