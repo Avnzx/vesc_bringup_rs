@@ -7,12 +7,15 @@
 #![no_std]
 #![no_main]
 
-use core::cell::RefCell;
+use core::{cell::RefCell, hint::black_box};
 
 use cortex_m::interrupt::Mutex;
-use fixed::{traits::FixedSigned, types::I16F16};
+use fixed::{
+    traits::{Fixed, FixedSigned},
+    types::I16F16,
+};
 use foc::{
-    park_clarke::{inverse_park, RotatingReferenceFrame},
+    park_clarke::{inverse_clarke, inverse_park, RotatingReferenceFrame, ThreePhaseReferenceFrame},
     pwm::{Modulation, Sinusoidal},
 };
 use panic_semihosting as _;
@@ -21,13 +24,13 @@ use cortex_m_rt::{entry, exception};
 use cortex_m_semihosting::hprintln;
 
 use stm32f4xx_hal::{
-    gpio::{GpioExt, PinState, Speed},
-    hal::digital::{OutputPin, *},
-    pac::TIM1,
-    prelude::*,
-    rcc::*,
-    spi::{Instance, Mode, Phase, Polarity, Spi},
-    timer::PwmChannel,
+    Listen, gpio::{GpioExt, PinState, Speed},
+ hal::digital::{OutputPin, *},
+ interrupt, pac::TIM1,
+ prelude::*,
+ rcc::*,
+ spi::{Instance, Mode, Phase, Polarity, Spi},
+ timer::{PwmChannel, Event}
 };
 
 const FLAG_WR: u16 = 0x0000;
@@ -74,6 +77,18 @@ fn main() -> ! {
     let nfault = gpiob.pb7.into_floating_input();
     let mut led_green = gpiob.pb0.into_push_pull_output();
 
+    gate_en.set_low();
+    for _ in 0..250_000 {
+        cortex_m::asm::nop();
+    }
+    gate_en.set_high();
+    for _ in 0..250_000 {
+        cortex_m::asm::nop();
+    }
+    gate_en.set_low();
+    for _ in 0..250_000 {
+        cortex_m::asm::nop();
+    }
     gate_en.set_high();
     hprintln!("FAULT? {}", if nfault.is_low() { "Y" } else { "N" });
 
@@ -112,9 +127,10 @@ fn main() -> ! {
     hprintln!("CTRL2 RECV: {}", rxdata);
 
     // TODO: Find normal RCC config and frequency for TIM1
-    let (mut pwm_mgr, (ch1, ch2, ch3, ..)) = dp.TIM1.pwm_hz(5.Hz(), &mut rcc);
-    // TODO: pwm_mgr.set_dead_time(dts_ticks);
+    let (mut pwm_mgr, (ch1, ch2, ch3, ..)) = dp.TIM1.pwm_hz(10.kHz(), &mut rcc);
+    pwm_mgr.set_dead_time(60);
     pwm_mgr.set_cms(stm32f4xx_hal::timer::CenterAlignedMode::CenterAligned1);
+    pwm_mgr.listen(Event::Update);
 
     let mut pwm_c1 = ch1
         .with(
@@ -170,21 +186,13 @@ fn main() -> ! {
     pwm_c3.enable();
     pwm_c3.enable_complementary();
 
-    //cortex_m::interrupt::free(|cs| {
-    //    G_PWMS.borrow(cs).replace(Some((pwm_c1, pwm_c2, pwm_c3)));
-    //});
+    cortex_m::interrupt::free(|cs| {
+        G_PWMS.borrow(cs).replace(Some((pwm_c1, pwm_c2, pwm_c3)));
+    });
 
-    /*
-    let mut tim_syst = cp.SYST;
-    tim_syst.set_reload(168000 - 1); // 1kHz
-    tim_syst.clear_current();
-    tim_syst.enable_interrupt();
-    tim_syst.enable_counter();`
-    */
-    
-    pwm_c1.set_duty(pwm_c1.get_max_duty() / 2);
-    pwm_c2.set_duty(pwm_c1.get_max_duty() / 5);
-    pwm_c3.set_duty(pwm_c1.get_max_duty() / 5);
+    unsafe { 
+        cortex_m::peripheral::NVIC::unmask(interrupt::TIM1_UP_TIM10);
+    }
 
     loop {
         for _ in 0..250_000 {
@@ -194,47 +202,56 @@ fn main() -> ! {
         led_green.toggle();
 
         hprintln!("FAULT? {}", if nfault.is_low() { "Y" } else { "N" });
+        /*
         drv8301_transfer(&mut spi3, &mut spi_ncs, FLAG_RD | REG_STAT1);
         let mut rxdata = drv8301_transfer(&mut spi3, &mut spi_ncs, FLAG_RD | REG_STAT2);
         hprintln!("STATUS1 RECV: {}", rxdata);
         rxdata = drv8301_transfer(&mut spi3, &mut spi_ncs, FLAG_RD);
         hprintln!("STATUS2 RECV: {}", rxdata);
+        */
     }
 }
 
-// SysTick freq == 1kHz
-#[exception]
-fn SysTick() {
-    /*
-    // Voltage expressed as a duty cycle... I don't care vro
-    static mut ANGLE: I16F16 = I16F16::lit("0");
-    const V_D: I16F16 = I16F16::lit("0");
-    const V_Q: I16F16 = I16F16::lit("0.2"); // Duty cycle from -1 to 1
+static G_ANGLE: Mutex<RefCell<I16F16>> = Mutex::new(RefCell::new(I16F16::lit("0")));
 
-    // Cooked, will wrap and fuck us but whatever
-    *ANGLE = *ANGLE + I16F16::lit("0.01");
-
-    let (sin_angle, cos_angle) = cordic::sin_cos(*ANGLE);
-    let v_ab: foc::park_clarke::TwoPhaseReferenceFrame = inverse_park(
-        cos_angle,
-        sin_angle,
-        RotatingReferenceFrame { d: V_D, q: V_Q },
-    );
-    // vvvv sinusoidal does inverse clarke vvvv
-    let v_abc = Sinusoidal::as_compare_value::<{ u16::max_value() }>(v_ab);
-
+#[interrupt]
+fn TIM1_UP_TIM10() {
     cortex_m::interrupt::free(|cs| {
+        // Voltage expressed as a duty cycle... I don't care vro
+        const V_D: I16F16 = I16F16::lit("0");
+        const V_Q: I16F16 = I16F16::lit("0.02"); // Duty cycle from -1 to 1
+
+        let ang_rc = G_ANGLE.borrow(cs);
+        let mut angle = ang_rc.take() + I16F16::lit("0.005");
+        if angle >= I16F16::lit("6.283") {
+            angle = angle - I16F16::lit("6.283");
+        }
+        let (sin_angle, cos_angle) = cordic::sin_cos(angle);
+        ang_rc.replace(angle);
+
+        let v_ab: foc::park_clarke::TwoPhaseReferenceFrame = inverse_park(
+            cos_angle,
+            sin_angle,
+            RotatingReferenceFrame { d: V_D, q: V_Q },
+        );
+
+        // vvvv sinusoidal does inverse clarke vvvv
+        let v_abc = Sinusoidal::modulate(v_ab);
+        // FIXME: 16.8k changes with TIM->ARR, fix!
+        let v_abc_norm = v_abc.map(|x| {
+            (((x + I16F16::lit("1")).unsigned_abs() * 16800) / 2).saturating_to_num::<u16>()
+        });
+
         let mut pwm = G_PWMS.borrow(cs).borrow_mut();
         if pwm.is_none() {
             return;
         }
 
         let (a, b, c) = pwm.as_mut().unwrap();
-        a.set_duty(v_abc[0]);
-        b.set_duty(v_abc[0]);
-        c.set_duty(v_abc[1]);
+        a.set_duty(v_abc_norm[0]);
+        b.set_duty(v_abc_norm[1]);
+        c.set_duty(v_abc_norm[2]);
     });
-    */
 }
 
 fn drv8301_transfer<T: Instance, E: stm32f4xx_hal::hal::digital::Error>(
