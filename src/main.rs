@@ -9,7 +9,7 @@
 
 use core::{cell::RefCell, hint::black_box};
 
-use cortex_m::interrupt::Mutex;
+use cortex_m::{interrupt::Mutex, Peripherals};
 use fixed::{
     traits::{Fixed, FixedSigned},
     types::I16F16,
@@ -20,17 +20,18 @@ use foc::{
 };
 use panic_semihosting as _;
 
-use cortex_m_rt::{entry, exception};
+use cortex_m_rt::entry;
 use cortex_m_semihosting::hprintln;
 
 use stm32f4xx_hal::{
-    Listen, gpio::{GpioExt, PinState, Speed},
+    Listen, Ptr, gpio::{GpioExt, PinState, Speed},
  hal::digital::{OutputPin, *},
- interrupt, pac::TIM1,
+ interrupt,
+ pac::{DWT, TIM1},
  prelude::*,
  rcc::*,
  spi::{Instance, Mode, Phase, Polarity, Spi},
- timer::{PwmChannel, Event}
+ timer::{Event, PwmChannel}
 };
 
 const FLAG_WR: u16 = 0x0000;
@@ -50,6 +51,7 @@ static G_PWMS: Mutex<
         )>,
     >,
 > = Mutex::new(RefCell::new(None));
+// FIXME: SAFETY: Find a way to use TIM1.BDTR.MOE (Main Output Enable)
 
 ///////////
 // Main. //
@@ -57,10 +59,9 @@ static G_PWMS: Mutex<
 #[entry]
 fn main() -> ! {
     // Embedded boilerplate...
-    let cp = cortex_m::Peripherals::take().unwrap();
+    let mut cp = cortex_m::Peripherals::take().unwrap();
     let dp = stm32f4xx_hal::pac::Peripherals::take().unwrap();
 
-    // TODO: Check registers
     let mut rcc = dp.RCC.freeze(
         Config::hse(24.MHz())
             .sysclk(168.MHz())
@@ -68,6 +69,12 @@ fn main() -> ! {
             .pclk1(42.MHz())
             .pclk2(84.MHz()),
     );
+
+    //dp.DBGMCU.apb2_fz().modify(|_, w| {
+    //    w.dbg_tim1_stop().set_bit() // Stops counting AND disables outputs!
+    //});
+    cp.DCB.enable_trace();
+    cp.DWT.enable_cycle_counter();
 
     let gpioa = dp.GPIOA.split(&mut rcc);
     let gpiob = dp.GPIOB.split(&mut rcc);
@@ -126,8 +133,8 @@ fn main() -> ! {
     rxdata = drv8301_transfer(&mut spi3, &mut spi_ncs, FLAG_RD);
     hprintln!("CTRL2 RECV: {}", rxdata);
 
-    // TODO: Find normal RCC config and frequency for TIM1
-    let (mut pwm_mgr, (ch1, ch2, ch3, ..)) = dp.TIM1.pwm_hz(10.kHz(), &mut rcc);
+    // TODO: Change back
+    let (mut pwm_mgr, (ch1, ch2, ch3, ..)) = dp.TIM1.pwm_hz(1.Hz(), &mut rcc);
     pwm_mgr.set_dead_time(60);
     pwm_mgr.set_cms(stm32f4xx_hal::timer::CenterAlignedMode::CenterAligned1);
     pwm_mgr.listen(Event::Update);
@@ -147,8 +154,10 @@ fn main() -> ! {
         );
     pwm_c1.set_polarity(stm32f4xx_hal::timer::Polarity::ActiveHigh);
     pwm_c1.set_complementary_polarity(stm32f4xx_hal::timer::Polarity::ActiveHigh);
-    pwm_c1.enable();
-    pwm_c1.enable_complementary();
+    pwm_c1.set_idle_state(stm32f4xx_hal::timer::IdleState::Reset);
+    pwm_c1.set_complementary_idle_state(stm32f4xx_hal::timer::IdleState::Reset);
+    //pwm_c1.enable();
+    //pwm_c1.enable_complementary();
 
     let mut pwm_c2 = ch2
         .with(
@@ -165,8 +174,10 @@ fn main() -> ! {
         );
     pwm_c2.set_polarity(stm32f4xx_hal::timer::Polarity::ActiveHigh);
     pwm_c2.set_complementary_polarity(stm32f4xx_hal::timer::Polarity::ActiveHigh);
-    pwm_c2.enable();
-    pwm_c2.enable_complementary();
+    pwm_c2.set_idle_state(stm32f4xx_hal::timer::IdleState::Reset);
+    pwm_c2.set_complementary_idle_state(stm32f4xx_hal::timer::IdleState::Reset);
+    //pwm_c2.enable();
+    //pwm_c2.enable_complementary();
 
     let mut pwm_c3 = ch3
         .with(
@@ -183,25 +194,29 @@ fn main() -> ! {
         );
     pwm_c3.set_polarity(stm32f4xx_hal::timer::Polarity::ActiveHigh);
     pwm_c3.set_complementary_polarity(stm32f4xx_hal::timer::Polarity::ActiveHigh);
-    pwm_c3.enable();
-    pwm_c3.enable_complementary();
+    pwm_c3.set_idle_state(stm32f4xx_hal::timer::IdleState::Reset);
+    pwm_c3.set_complementary_idle_state(stm32f4xx_hal::timer::IdleState::Reset);
+    //pwm_c3.enable();
+    //pwm_c3.enable_complementary();
 
     cortex_m::interrupt::free(|cs| {
         G_PWMS.borrow(cs).replace(Some((pwm_c1, pwm_c2, pwm_c3)));
     });
 
-    unsafe { 
+    let hall1 = gpioc.pc6.into_pull_up_input();
+    let hall2 = gpioc.pc7.into_pull_up_input();
+    let hall3 = gpioc.pc8.into_pull_up_input();
+
+    unsafe {
         cortex_m::peripheral::NVIC::unmask(interrupt::TIM1_UP_TIM10);
     }
 
     loop {
-        for _ in 0..250_000 {
-            cortex_m::asm::nop();
-        }
+        cortex_m::asm::delay(250000);
 
         led_green.toggle();
 
-        hprintln!("FAULT? {}", if nfault.is_low() { "Y" } else { "N" });
+        //hprintln!("FAULT? {}", if nfault.is_low() { "Y" } else { "N" });
         /*
         drv8301_transfer(&mut spi3, &mut spi_ncs, FLAG_RD | REG_STAT1);
         let mut rxdata = drv8301_transfer(&mut spi3, &mut spi_ncs, FLAG_RD | REG_STAT2);
@@ -216,42 +231,57 @@ static G_ANGLE: Mutex<RefCell<I16F16>> = Mutex::new(RefCell::new(I16F16::lit("0"
 
 #[interrupt]
 fn TIM1_UP_TIM10() {
-    cortex_m::interrupt::free(|cs| {
-        // Voltage expressed as a duty cycle... I don't care vro
-        const V_D: I16F16 = I16F16::lit("0");
-        const V_Q: I16F16 = I16F16::lit("0.02"); // Duty cycle from -1 to 1
+    let dp = stm32f4xx_hal::pac::Peripherals::take().unwrap();
+    hprintln!("{}", DWT::cycle_count());
 
+    /*
+    // Voltage expressed as a duty cycle... I don't care vro
+    const V_D: I16F16 = I16F16::lit("0");
+    const V_Q: I16F16 = I16F16::lit("0.02"); // Duty cycle from -1 to 1
+
+    let mut angle: I16F16 = I16F16::ZERO;
+    cortex_m::interrupt::free(|cs| {
         let ang_rc = G_ANGLE.borrow(cs);
-        let mut angle = ang_rc.take() + I16F16::lit("0.005");
+        angle = ang_rc.take() + I16F16::lit("0.0001");
         if angle >= I16F16::lit("6.283") {
             angle = angle - I16F16::lit("6.283");
         }
-        let (sin_angle, cos_angle) = cordic::sin_cos(angle);
         ang_rc.replace(angle);
+    });
 
-        let v_ab: foc::park_clarke::TwoPhaseReferenceFrame = inverse_park(
-            cos_angle,
-            sin_angle,
-            RotatingReferenceFrame { d: V_D, q: V_Q },
-        );
+    let (sin_angle, cos_angle) = cordic::sin_cos(angle);
 
-        // vvvv sinusoidal does inverse clarke vvvv
-        let v_abc = Sinusoidal::modulate(v_ab);
-        // FIXME: 16.8k changes with TIM->ARR, fix!
-        let v_abc_norm = v_abc.map(|x| {
-            (((x + I16F16::lit("1")).unsigned_abs() * 16800) / 2).saturating_to_num::<u16>()
-        });
+    let v_ab: foc::park_clarke::TwoPhaseReferenceFrame = inverse_park(
+        cos_angle,
+        sin_angle,
+        RotatingReferenceFrame { d: V_D, q: V_Q },
+    );
 
+    // vvvv sinusoidal does inverse clarke vvvv
+    let v_abc = Sinusoidal::modulate(v_ab);
+    // FIXME: 16.8k changes with TIM->ARR, fix!
+    let v_abc_norm = v_abc
+        .map(|x| (((x + I16F16::lit("1")).unsigned_abs() * 16800) / 2).saturating_to_num::<u16>());
+
+    cortex_m::interrupt::free(|cs| {
         let mut pwm = G_PWMS.borrow(cs).borrow_mut();
-        if pwm.is_none() {
-            return;
-        }
-
         let (a, b, c) = pwm.as_mut().unwrap();
         a.set_duty(v_abc_norm[0]);
         b.set_duty(v_abc_norm[1]);
         c.set_duty(v_abc_norm[2]);
     });
+    
+
+    */
+    unsafe {
+        Peripherals::steal().DWT.set_cycle_count(0);
+    }
+}
+
+// Freewheeling
+fn motor_disable() {
+    //TIM1::steal().
+    // TODO: FIXME!
 }
 
 fn drv8301_transfer<T: Instance, E: stm32f4xx_hal::hal::digital::Error>(
